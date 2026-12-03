@@ -1,10 +1,13 @@
+import { createDatabase } from '../../src/store/database.js';
 import { createApp } from '../../src/app.js';
 
 export async function createTestServer() {
-  const server = createApp().listen(0);
+  // No `file` => in-memory database, so tests never touch data/db.json.
+  const db = await createDatabase();
+  const server = createApp({ db }).listen(0);
   await new Promise((resolve) => server.once('listening', resolve));
 
-  return { server, baseUrl: `http://127.0.0.1:${server.address().port}` };
+  return { server, db, baseUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
 export function closeServer(server) {

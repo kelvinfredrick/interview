@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { HttpError } from '../utils/httpError.js';
-import { addTicket, getBranchTickets, getTicketById } from '../store/tickets.store.js';
 
 const MAX_TEXT_LENGTH = 100;
 
@@ -9,9 +8,24 @@ const BRANCH_ID_PATTERN = /^[1-9]\d*$/;
 const BRANCH_ID_MESSAGE = 'branchId must be a positive integer';
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/;
+const ACTIVE_STATUSES = new Set(['waiting', 'serving']);
 
 function timestamp() {
   return new Date().toISOString();
+}
+
+/** Case- and whitespace-insensitive key so "John  Doe" and "john doe" count as the same customer. */
+function normalizeName(customerName) {
+  return customerName.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function findActiveTicketByName(branchTickets, customerName) {
+  const normalizedName = normalizeName(customerName);
+
+  return branchTickets.find(
+    (ticket) =>
+      ACTIVE_STATUSES.has(ticket.status) && normalizeName(ticket.customerName) === normalizedName,
+  );
 }
 
 function parseBranchIdParam(rawBranchId) {
@@ -87,57 +101,97 @@ function parseTicketInput(input) {
   return { customerName, serviceType, branchId };
 }
 
-export function createTicket(input) {
-  const { customerName, serviceType, branchId } = parseTicketInput(input);
+/**
+ * @param {ReturnType<typeof import('../store/tickets.store.js').createTicketStore>} store
+ */
+export function createTicketsService(store) {
+  const countWaiting = (branchTickets) =>
+    branchTickets.filter((ticket) => ticket.status === 'waiting').length;
 
-  const ticket = {
-    id: randomUUID(),
-    customerName,
-    serviceType,
-    branchId,
-    status: 'waiting',
-    createdAt: timestamp(),
-    calledAt: null,
-    completedAt: null,
-  };
+  /** `position` is derived: 1-based place in the waiting queue, `null` once called. */
+  const toTicketResponse = (ticket, position = null) => ({ ...ticket, position });
 
-  addTicket(ticket);
-  return ticket;
-}
+  async function createTicket(input) {
+    const { customerName, serviceType, branchId } = parseTicketInput(input);
+    const branchTickets = store.getBranchTickets(branchId);
 
-export function listWaitingTickets(rawBranchId) {
-  const branchId = parseBranchIdParam(rawBranchId);
+    // Checked and inserted synchronously, so concurrent requests cannot both pass this guard.
+    const existingTicket = findActiveTicketByName(branchTickets, customerName);
 
-  // Tickets are stored in arrival order, so filtering keeps them oldest first.
-  return getBranchTickets(branchId).filter((ticket) => ticket.status === 'waiting');
-}
+    if (existingTicket) {
+      throw new HttpError(
+        409,
+        `"${customerName}" already has ticket ${existingTicket.number} (${existingTicket.status}) in branch ${branchId}`,
+      );
+    }
 
-export function callNextTicket(rawBranchId) {
-  const branchId = parseBranchIdParam(rawBranchId);
-  const ticket = getBranchTickets(branchId).find((candidate) => candidate.status === 'waiting');
+    const ticket = {
+      id: randomUUID(),
+      number: branchTickets.length + 1,
+      customerName,
+      serviceType,
+      branchId,
+      status: 'waiting',
+      createdAt: timestamp(),
+      calledAt: null,
+      completedAt: null,
+    };
 
-  if (!ticket) {
-    throw new HttpError(404, `No waiting tickets for branch ${branchId}`);
+    const position = countWaiting(branchTickets) + 1;
+    await store.addTicket(ticket);
+    return toTicketResponse(ticket, position);
   }
 
-  ticket.status = 'serving';
-  ticket.calledAt = timestamp();
-  return ticket;
-}
+  async function listWaitingTickets(rawBranchId) {
+    const branchId = parseBranchIdParam(rawBranchId);
 
-export function completeTicket(rawTicketId) {
-  const ticketId = parseTicketId(rawTicketId);
-  const ticket = getTicketById(ticketId);
-
-  if (!ticket) {
-    throw new HttpError(404, `Ticket ${ticketId} not found`);
+    // Tickets are stored in arrival order, so filtering keeps them oldest first.
+    return store
+      .getBranchTickets(branchId)
+      .filter((ticket) => ticket.status === 'waiting')
+      .map((ticket, index) => toTicketResponse(ticket, index + 1));
   }
 
-  if (ticket.status !== 'serving') {
-    throw new HttpError(409, `Ticket ${ticketId} cannot be completed from status "${ticket.status}"`);
+  async function callNextTicket(rawBranchId) {
+    const branchId = parseBranchIdParam(rawBranchId);
+    const ticket = store
+      .getBranchTickets(branchId)
+      .find((candidate) => candidate.status === 'waiting');
+
+    if (!ticket) {
+      throw new HttpError(404, `No waiting tickets for branch ${branchId}`);
+    }
+
+    const calledTicket = await store.updateTicket(ticket.id, {
+      status: 'serving',
+      calledAt: timestamp(),
+    });
+
+    return toTicketResponse(calledTicket);
   }
 
-  ticket.status = 'completed';
-  ticket.completedAt = timestamp();
-  return ticket;
+  async function completeTicket(rawTicketId) {
+    const ticketId = parseTicketId(rawTicketId);
+    const ticket = store.getTicketById(ticketId);
+
+    if (!ticket) {
+      throw new HttpError(404, `Ticket ${ticketId} not found`);
+    }
+
+    if (ticket.status !== 'serving') {
+      throw new HttpError(
+        409,
+        `Ticket ${ticketId} cannot be completed from status "${ticket.status}"`,
+      );
+    }
+
+    const completedTicket = await store.updateTicket(ticketId, {
+      status: 'completed',
+      completedAt: timestamp(),
+    });
+
+    return toTicketResponse(completedTicket);
+  }
+
+  return { createTicket, listWaitingTickets, callNextTicket, completeTicket };
 }

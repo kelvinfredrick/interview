@@ -1,18 +1,20 @@
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { resetTickets } from '../src/store/tickets.store.js';
 import { apiRequest, closeServer, createTestServer } from './helpers/server.js';
 
 let server;
+let db;
 let baseUrl;
 
 before(async () => {
-  ({ server, baseUrl } = await createTestServer());
+  ({ server, db, baseUrl } = await createTestServer());
 });
 
 after(() => closeServer(server));
 
-beforeEach(() => resetTickets());
+beforeEach(() => {
+  db.data.tickets = [];
+});
 
 function ticketPayload(overrides = {}) {
   return {
@@ -50,8 +52,21 @@ describe('POST /api/tickets', () => {
     assert.equal(response.body.calledAt, null);
     assert.equal(response.body.completedAt, null);
 
-    const second = await createTicket();
+    const second = await createTicket({ customerName: 'Jane Doe' });
     assert.notEqual(response.body.id, second.id);
+  });
+
+  it('gives each ticket a queue number and a queue position', async () => {
+    const first = await createTicket({ customerName: 'First' });
+    const second = await createTicket({ customerName: 'Second' });
+    const otherBranch = await createTicket({ customerName: 'Other', branchId: 2 });
+
+    assert.equal(first.number, 1);
+    assert.equal(first.position, 1);
+    assert.equal(second.number, 2);
+    assert.equal(second.position, 2);
+    assert.equal(otherBranch.number, 1, 'numbering is per branch');
+    assert.equal(otherBranch.position, 1);
   });
 
   it('rejects missing and invalid fields with 400', async () => {
@@ -67,6 +82,69 @@ describe('POST /api/tickets', () => {
       'serviceType is required',
       'branchId must be a positive integer',
     ]);
+  });
+});
+
+describe('duplicate customer names', () => {
+  it('rejects a second active ticket for the same name in a branch', async () => {
+    const first = await createTicket({ customerName: 'John Doe' });
+
+    const response = await apiRequest(baseUrl, '/api/tickets', {
+      method: 'POST',
+      body: ticketPayload({ customerName: 'John Doe' }),
+    });
+
+    assert.equal(response.status, 409);
+    assert.match(response.body.error, new RegExp(`already has ticket ${first.number}`));
+  });
+
+  it('treats names case- and whitespace-insensitively', async () => {
+    await createTicket({ customerName: 'John Doe' });
+
+    const response = await apiRequest(baseUrl, '/api/tickets', {
+      method: 'POST',
+      body: ticketPayload({ customerName: '  john   DOE  ' }),
+    });
+
+    assert.equal(response.status, 409);
+  });
+
+  it('keeps blocking duplicate names while the ticket is being served', async () => {
+    await createTicket({ customerName: 'John Doe' });
+    await apiRequest(baseUrl, '/api/branches/1/tickets/next', { method: 'POST' });
+
+    const response = await apiRequest(baseUrl, '/api/tickets', {
+      method: 'POST',
+      body: ticketPayload({ customerName: 'John Doe' }),
+    });
+
+    assert.equal(response.status, 409);
+  });
+
+  it('allows the same name in a different branch', async () => {
+    await createTicket({ customerName: 'John Doe', branchId: 1 });
+
+    const response = await apiRequest(baseUrl, '/api/tickets', {
+      method: 'POST',
+      body: ticketPayload({ customerName: 'John Doe', branchId: 2 }),
+    });
+
+    assert.equal(response.status, 201);
+    assert.equal(response.body.number, 1);
+  });
+
+  it('allows the name again once the previous ticket is completed', async () => {
+    const first = await createTicket({ customerName: 'John Doe' });
+    await apiRequest(baseUrl, '/api/branches/1/tickets/next', { method: 'POST' });
+    await apiRequest(baseUrl, `/api/tickets/${first.id}/complete`, { method: 'PATCH' });
+
+    const response = await apiRequest(baseUrl, '/api/tickets', {
+      method: 'POST',
+      body: ticketPayload({ customerName: 'John Doe' }),
+    });
+
+    assert.equal(response.status, 201);
+    assert.equal(response.body.number, 2);
   });
 });
 
@@ -142,12 +220,16 @@ describe('GET /api/branches/:branchId/tickets', () => {
       response.body.map((ticket) => ticket.id),
       [first.id, second.id],
     );
+    assert.deepEqual(
+      response.body.map((ticket) => ticket.position),
+      [1, 2],
+    );
     assert.ok(!response.body.some((ticket) => ticket.id === otherBranch.id));
   });
 
   it('stops returning a ticket once it is called', async () => {
-    const first = await createTicket();
-    const second = await createTicket();
+    const first = await createTicket({ customerName: 'First' });
+    const second = await createTicket({ customerName: 'Second' });
 
     await apiRequest(baseUrl, '/api/branches/1/tickets/next', { method: 'POST' });
     const response = await apiRequest(baseUrl, '/api/branches/1/tickets');
@@ -155,6 +237,11 @@ describe('GET /api/branches/:branchId/tickets', () => {
     assert.deepEqual(
       response.body.map((ticket) => ticket.id),
       [second.id],
+    );
+    assert.deepEqual(
+      response.body.map((ticket) => ticket.position),
+      [1],
+      'positions renumber from 1 for the customers still waiting',
     );
   });
 
@@ -175,7 +262,9 @@ describe('POST /api/branches/:branchId/tickets/next', () => {
 
     assert.equal(response.status, 200);
     assert.equal(response.body.id, first.id);
+    assert.equal(response.body.number, first.number);
     assert.equal(response.body.status, 'serving');
+    assert.equal(response.body.position, null, 'a serving ticket is no longer in the queue');
     assert.ok(!Number.isNaN(Date.parse(response.body.calledAt)));
   });
 
@@ -219,6 +308,7 @@ describe('PATCH /api/tickets/:ticketId/complete', () => {
 
     assert.equal(response.status, 200);
     assert.equal(response.body.status, 'completed');
+    assert.equal(response.body.position, null);
     assert.ok(!Number.isNaN(Date.parse(response.body.completedAt)));
   });
 
