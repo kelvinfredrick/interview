@@ -1,0 +1,122 @@
+Software Engineer — Practical Coding Assessment
+
+Duration: 40 minutes
+Assessment type: Practical software development
+Technology: JavaScript, Node.js and Express
+
+Scenario
+
+A bank requires a simple queue management system that allows customers to join a queue and service officers to call and attend to customers.
+
+Your task is to implement a lightweight REST API that manages this process.
+
+1. Ticket creation
+
+Implement an endpoint:
+
+POST /api/tickets
+
+Accept the following request:
+
+{
+  "customerName": "John Doe",
+  "serviceType": "Cash Deposit",
+  "branchId": 1
+}
+Generate a unique ticket identifier and store the ticket with:
+
+Ticket ID
+
+Customer name
+
+Service type
+
+Branch ID
+
+Status: waiting
+
+Creation timestamp
+
+Validate all required inputs.
+
+2. Retrieve waiting tickets
+
+Implement:
+
+GET /api/branches/:branchId/tickets
+
+Return waiting tickets belonging to the specified branch, ordered from oldest to newest.
+
+Tickets belonging to other branches must not be returned.
+
+3. Call the next customer
+
+Implement:
+
+POST /api/branches/:branchId/tickets/next
+
+The endpoint should:
+
+Select the oldest waiting ticket for the specified branch.
+
+Update its status to serving.
+
+Record the time the ticket was called.
+
+Return the updated ticket.
+
+Handle situations where no waiting tickets exist.
+
+A ticket that has already been called must not be called again through this endpoint.
+
+4. Complete a ticket
+
+Implement:
+
+PATCH /api/tickets/:ticketId/complete
+
+Update a serving ticket to completed and record its completion timestamp.
+
+A waiting or already completed ticket must not be completed.
+
+Technical requirements
+
+Use Node.js and Express.
+
+Use in-memory storage. A database installation is not required.
+
+Return appropriate HTTP status codes and meaningful JSON responses.
+
+Implement input validation and error handling.
+
+Organize your code so it can be maintained and extended.
+
+Write at least two automated tests for important business rules.
+
+Discussion questions
+
+If time permits, explain:
+
+How would you prevent two service officers from calling the same ticket simultaneously if PostgreSQL were used?
+
+How would you restrict service officers to their assigned branches?
+
+How would you notify a customer-facing display immediately when a ticket is called?
+
+What changes would be required to support thousands of concurrent users?
+
+Submission
+
+Provide:
+
+Source code.
+
+Instructions for starting the application.
+
+Instructions for running the tests.
+
+A brief explanation of any assumptions or incomplete requirements.
+
+Prioritize correctness, security and maintainability over unnecessary complexity.
+
+You are not expected to build a complete production application within the allocated time.
